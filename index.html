@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gemini Chatbot Sederhana (Node.js & Firestore)</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+      /* Mengatur agar font Inter digunakan */
+      body {
+        font-family: "Inter", sans-serif;
+        background-color: #f7f7f7;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        min-height: 100vh;
+      }
+      /* Mengatur tinggi container chat agar bisa di-scroll */
+      #chat-container {
+        max-height: 70vh;
+        overflow-y: auto;
+        scroll-behavior: smooth;
+      }
+      /* Style untuk loader */
+      .loader {
+        border: 4px solid #f3f3f3;
+        border-top: 4px solid #3b82f6;
+        border-radius: 50%;
+        width: 20px;
+        height: 20px;
+        animation: spin 1s linear infinite;
+      }
+      @keyframes spin {
+        0% {
+          transform: rotate(0deg);
+        }
+        100% {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+  </head>
+  <body class="bg-gray-100">
+    <div class="w-full max-w-2xl bg-white shadow-xl rounded-xl flex flex-col h-[90vh]">
+      <!-- Header -->
+      <header class="p-4 border-b border-gray-200 bg-blue-600 rounded-t-xl">
+        <h1 class="text-xl font-bold text-white">Gemini Chatbot (Node.js & Firestore)</h1>
+        <p id="user-info" class="text-sm text-blue-200 mt-1">Status: Memuat...</p>
+      </header>
+
+      <!-- Chat Area -->
+      <div id="chat-container" class="flex-grow p-4 space-y-4">
+        <!-- Pesan akan dimuat di sini -->
+      </div>
+
+      <!-- Input Area -->
+      <div class="p-4 border-t border-gray-200 bg-gray-50 rounded-b-xl">
+        <form id="chat-form" class="flex items-center">
+          <input type="text" id="user-input" placeholder="Ketik pesan Anda di sini..." class="flex-grow p-3 border border-gray-300 rounded-l-lg focus:outline-none focus:ring-2 focus:ring-blue-500" required />
+          <button type="submit" id="send-button" class="px-6 py-3 bg-blue-600 text-white font-semibold rounded-r-lg hover:bg-blue-700 transition duration-150 ease-in-out disabled:opacity-50" disabled>Kirim</button>
+        </form>
+        <div id="loading-indicator" class="hidden mt-2 text-center text-blue-500 flex items-center justify-center">
+          <div class="loader mr-2"></div>
+          Menunggu balasan Gemini...
+        </div>
+      </div>
+    </div>
+
+    <!-- Firebase SDKs -->
+    <script type="module">
+      import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+      import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+      import { getFirestore, collection, query, orderBy, onSnapshot, addDoc, serverTimestamp, where, limit } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+      import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+      // Set Firebase Log Level to Debug
+      setLogLevel("Debug");
+
+      // --- PERBAIKAN INI MEMUNGKINKAN APP BERJALAN SECARA LOKAL (file:///...) ---
+      // Jika variabel global tidak ditemukan (saat dibuka lokal), gunakan nilai dummy.
+      const dummyConfig = { apiKey: "dummy", authDomain: "dummy.firebaseapp.com", projectId: "dummy" };
+
+      const appId = typeof __app_id !== "undefined" ? __app_id : "default-app-id";
+      const firebaseConfig = typeof __firebase_config !== "undefined" ? JSON.parse(__firebase_config) : dummyConfig;
+      const initialAuthToken = typeof __initial_auth_token !== "undefined" ? __initial_auth_token : null;
+      // --------------------------------------------------------------------------
+
+      let db;
+      let auth;
+      let userId = null;
+      let chatHistory = [];
+      let isAuthReady = false;
+
+      const CHAT_COLLECTION = "chat_messages";
+
+      const chatContainer = document.getElementById("chat-container");
+      const chatForm = document.getElementById("chat-form");
+      const userInput = document.getElementById("user-input");
+      const sendButton = document.getElementById("send-button");
+      const loadingIndicator = document.getElementById("loading-indicator");
+      const userInfo = document.getElementById("user-info");
+
+      /**
+       * Menggulir chat container ke bawah.
+       */
+      const scrollToBottom = () => {
+        chatContainer.scrollTop = chatContainer.scrollHeight;
+      };
+
+      /**
+       * Merender pesan di UI.
+       * @param {string} role - 'user' atau 'model'
+       * @param {string} text - Isi pesan
+       */
+      const renderMessage = (role, text) => {
+        const messageWrapper = document.createElement("div");
+        messageWrapper.className = `flex ${role === "user" ? "justify-end" : "justify-start"}`;
+
+        const messageBubble = document.createElement("div");
+        messageBubble.className = `max-w-xs md:max-w-md lg:max-w-lg p-3 rounded-xl shadow-md ${role === "user" ? "bg-blue-600 text-white rounded-br-none" : "bg-gray-200 text-gray-800 rounded-tl-none"}`;
+        messageBubble.style.whiteSpace = "pre-wrap";
+        messageBubble.innerHTML = text;
+
+        messageWrapper.appendChild(messageBubble);
+        chatContainer.appendChild(messageWrapper);
+        scrollToBottom();
+      };
+
+      /**
+       * Menginisialisasi Firebase dan autentikasi.
+       */
+      const initializeFirebase = async () => {
+        if (!firebaseConfig || firebaseConfig.apiKey === "dummy") {
+          // Hanya menampilkan pesan ini jika konfigurasi dummy digunakan
+          userInfo.textContent = "Status: Berjalan Lokal (Firestore dinonaktifkan).";
+          console.log("Menjalankan secara lokal, Firestore dilewati.");
+          isAuthReady = true;
+          sendButton.disabled = false;
+          renderMessage("model", "Halo! Saya Gemini Chatbot. Karena Anda menjalankan secara lokal, riwayat chat tidak akan disimpan di database. Mari kita mulai percakapan.");
+          return;
+        }
+
+        try {
+          const app = initializeApp(firebaseConfig);
+          db = getFirestore(app);
+          auth = getAuth(app);
+
+          if (initialAuthToken) {
+            await signInWithCustomToken(auth, initialAuthToken);
+          } else {
+            await signInAnonymously(auth);
+          }
+
+          onAuthStateChanged(auth, (user) => {
+            if (user) {
+              userId = user.uid;
+              userInfo.textContent = `User ID: ${userId.substring(0, 8)}... (Full ID: ${userId})`;
+              isAuthReady = true;
+              sendButton.disabled = false;
+              loadChatHistory();
+            } else {
+              // Tidak seharusnya terjadi karena kita memaksa sign-in
+              console.log("Pengguna keluar.");
+              isAuthReady = true;
+              sendButton.disabled = true;
+              userInfo.textContent = "Status: Autentikasi Gagal";
+            }
+          });
+        } catch (error) {
+          console.error("Kesalahan inisialisasi Firebase atau autentikasi:", error);
+          userInfo.textContent = `Kesalahan Auth: ${error.message}`;
+          sendButton.disabled = true;
+        }
+      };
+
+      /**
+       * Menyimpan pasangan pesan (User dan Model) ke Firestore.
+       * @param {object} userMsg - Pesan pengguna.
+       * @param {object} modelMsg - Pesan model.
+       */
+      const saveMessagePair = async (userMsg, modelMsg) => {
+        if (!db || !userId) {
+          console.error("Firestore atau User ID tidak siap.");
+          return;
+        }
+
+        const messageData = {
+          userId: userId,
+          userText: userMsg.parts[0].text,
+          modelText: modelMsg.parts[0].text,
+          timestamp: serverTimestamp(),
+        };
+
+        const path = `/artifacts/${appId}/users/${userId}/${CHAT_COLLECTION}`;
+
+        try {
+          await addDoc(collection(db, path), messageData);
+          console.log("Pesan berhasil disimpan di Firestore.");
+        } catch (error) {
+          console.error("Kesalahan menyimpan pesan ke Firestore:", error);
+        }
+      };
+
+      /**
+       * Memuat riwayat chat dari Firestore menggunakan onSnapshot.
+       */
+      const loadChatHistory = () => {
+        if (!db || !userId) {
+          // Tunggu sampai db dan userId siap
+          return;
+        }
+
+        chatContainer.innerHTML = ""; // Bersihkan container sebelum memuat
+
+        const path = `/artifacts/${appId}/users/${userId}/${CHAT_COLLECTION}`;
+        const q = query(
+          collection(db, path),
+          orderBy("timestamp", "asc"),
+          limit(50) // Batasi hingga 50 pesan terakhir
+        );
+
+        onSnapshot(
+          q,
+          (snapshot) => {
+            chatContainer.innerHTML = ""; // Bersihkan lagi untuk menghindari duplikasi saat update
+            chatHistory = [];
+
+            snapshot.docs.forEach((doc) => {
+              const data = doc.data();
+
+              // Rekonstruksi chat history (user message)
+              renderMessage("user", data.userText);
+              chatHistory.push({ role: "user", parts: [{ text: data.userText }] });
+
+              // Rekonstruksi chat history (model response)
+              renderMessage("model", data.modelText);
+              chatHistory.push({ role: "model", parts: [{ text: data.modelText }] });
+            });
+
+            scrollToBottom();
+
+            if (chatHistory.length === 0) {
+              renderMessage("model", "Halo! Saya Gemini Chatbot. Mari kita mulai percakapan.");
+            }
+
+            console.log(`Riwayat chat dimuat. Total pesan: ${chatHistory.length / 2} pasang.`);
+          },
+          (error) => {
+            console.error("Kesalahan memuat riwayat chat:", error);
+            renderMessage("model", "Kesalahan memuat riwayat dari database.");
+          }
+        );
+      };
+
+      /**
+       * Mengirim pesan ke backend Node.js dan mendapatkan respons Gemini.
+       * @param {string} prompt - Pesan yang diketik pengguna.
+       */
+      const sendMessage = async (prompt) => {
+        const userMsg = { role: "user", parts: [{ text: prompt }] };
+
+        // Tambahkan pesan pengguna ke riwayat untuk dikirim ke backend
+        chatHistory.push(userMsg);
+
+        // Tampilkan loading dan disable input
+        sendButton.disabled = true;
+        loadingIndicator.classList.remove("hidden");
+        // Karena onSnapshot sudah tidak aktif di mode lokal, kita harus render manual
+        renderMessage("user", prompt);
+
+        try {
+          const response = await fetch("http://localhost:3001/generate-text", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            // Kirim seluruh riwayat agar Gemini mengingat konteks
+            body: JSON.stringify({ history: chatHistory }),
+          });
+
+          if (!response.ok) {
+            const errorData = await response.json();
+            throw new Error(errorData.error || `HTTP error! status: ${response.status}`);
+          }
+
+          const data = await response.json();
+          const modelText = data.text;
+
+          const modelMsg = { role: "model", parts: [{ text: modelText }] };
+
+          // Tambahkan balasan model ke riwayat lokal
+          chatHistory.push(modelMsg);
+
+          // Tampilkan balasan model di UI
+          renderMessage("model", modelText);
+
+          // Simpan pesan hanya jika Firestore aktif (tidak terjadi di mode lokal ini)
+          if (firebaseConfig.apiKey !== "dummy") {
+            await saveMessagePair(userMsg, modelMsg);
+          }
+        } catch (error) {
+          console.error("Kesalahan saat mengirim pesan:", error);
+          const errorMsg = "Maaf, terjadi kesalahan saat menghubungi server atau Gemini API. (Pastikan server Node.js berjalan)";
+
+          // Tambahkan pesan error ke riwayat (opsional, untuk tampilan saja)
+          const errorModelMsg = { role: "model", parts: [{ text: errorMsg }] };
+
+          // Tampilkan pesan error di UI
+          renderMessage("model", errorMsg);
+        } finally {
+          // Sembunyikan loading dan aktifkan kembali input
+          sendButton.disabled = false;
+          loadingIndicator.classList.add("hidden");
+          userInput.focus();
+        }
+      };
+
+      // Event Listener untuk formulir chat
+      chatForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const prompt = userInput.value.trim();
+
+        if (prompt && isAuthReady) {
+          userInput.value = "";
+          sendMessage(prompt);
+        }
+      });
+
+      // Mulai inisialisasi Firebase saat halaman dimuat
+      initializeFirebase();
+    </script>
+  </body>
+</html>
